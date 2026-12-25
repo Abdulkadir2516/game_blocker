@@ -1,22 +1,31 @@
-"""
-Oyun Sitesi Engelleyici - Yapay Zeka Entegrasyonlu
-
-"""
-
 import os
-import time
+import re
 import sys
+import time
+import socket
 import signal
 import logging
 import threading
-import re
-from typing import Optional, List
+from typing import Optional, List, Dict
 
+import requests
 import pygetwindow as gw
 import pyautogui
 from groq import Groq
+from dotenv import load_dotenv
+
+load_dotenv()
 
 # ===================== AYARLAR =====================
+
+# Öğretmen bilgisayarının yerel ağ IP adresi (ipconfig ile öğren)
+SERVER_BASE_URL: str = "http://127.0.0.1:8000/"
+
+SYNC_INTERVAL: int = 30       # Sunucudan listeleri yenileme süresi (saniye)
+CHECK_INTERVAL: float = 0.5   # Aktif pencere kontrol aralığı (saniye)
+
+GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "")
+GROQ_MODEL: str = "openai/gpt-oss-120b"
 
 BROWSERS: List[str] = [
     "Google Chrome",
@@ -26,78 +35,93 @@ BROWSERS: List[str] = [
     "Brave",
 ]
 
-CHECK_INTERVAL: float = 0.5
-
-# Groq API ayarları
-GROQ_API_KEY: str = os.getenv("GROQ_API_KEY")
-GROQ_MODEL: str = "openai/gpt-oss-120b"
-GROQ_TEMPERATURE: float = 0.0
-GROQ_MAX_TOKENS: int = 500
-GROQ_TIMEOUT: int = 15
-
-USE_FALLBACK_IF_NO_API: bool = True
-
-# Beyaz liste (engellenmeyecek siteler)
-WHITELIST: List[str] = [
-    "google.com", "wikipedia.org", "ebs.gov.tr", "meb.gov.tr", "eba.gov.tr",
-    "khanacademy.org", "coursera.org", "udemy.com", "edx.org", "codecademy.com",
-    "github.com", "stackoverflow.com", "python.org", "w3schools.com","kahoot.it",
-    "microsoft.com", "apple.com", "mozilla.org", "canva.com", "padlet.com", "quizlet.com"
-]
-# Yerel oyun domain listesi (fallback için)
-GAMING_DOMAINS: List[str] = [
-    "poki.com", "y8.com", "miniclip.com", "kizi.com", "crazygames.com",
-    "roblox.com", "fortnite.com", "pubg.com", "garena.com", "leagueoflegends.com",
-    "minecraft.net", "steampowered.com", "epicgames.com", "itch.io", "kongregate.com",
-    "armorgames.com", "addictinggames.com", "primarygames.com", "coolmathgames.com",
-    "friv.com", "gamesgames.com", "agame.com", "play.google.com", "xbox.com",
-    "playstation.com", "nintendo.com", "steam.com", "origin.com", "battle.net",
-    "riotgames.com", "ea.com", "ubisoft.com", "capcom.com", "bandainamcoent.com",
-    "square-enix.com", "konami.com", "rockstargames.com", "bethesda.net",
-    "blizzard.com", "activision.com", "electronicarts.com", "sega.com",
-    "popcap.com", "king.com", "supercell.com"
-]
-
-# Yerel anahtar kelime listesi (fallback için)
-GAME_KEYWORDS: List[str] = [
-    "oyun", "game", "games", "oyna", "fortnite", "minecraft", "roblox",
-    "pubg", "free fire", "among us", "league of legends", "lol", "dota 2",
-    "cs:go", "valorant", "apex", "fall guys", "candy crush", "subway surfers",
-    "temple run", "clash of clans", "clash royale", "pokemon", "zelda",
-    "mario", "sonic", "gta", "call of duty", "fifa", "pes", "nba", "f1",
-    "need for speed", "steam", "epic games", "origin", "battle.net",
-    "riot games", "ea", "ubisoft", "nintendo", "playstation", "xbox",
-    "sega", "capcom", "bandai", "square enix", "konami", "rockstar",
-    "bethesda", "blizzard", "activision", "poki", "y8", "kizi", "miniclip",
-    "crazygames", "friv", "armorgames", "kongregate", "itch.io"
-]
-
-LOG_FORMAT: str = "[%(asctime)s] %(levelname)s: %(message)s"
-LOG_DATEFMT: str = "%H:%M:%S"
+PC_NAME: str = socket.gethostname()
 
 # ===================================================
 
 logging.basicConfig(
     level=logging.INFO,
-    format=LOG_FORMAT,
-    datefmt=LOG_DATEFMT,
+    format="[%(asctime)s] %(levelname)s: %(message)s",
+    datefmt="%H:%M:%S",
     handlers=[logging.StreamHandler(sys.stdout)],
 )
-logger = logging.getLogger("GameBlocker")
+logger = logging.getLogger("OgrenciBlocker")
 
 stop_event = threading.Event()
+config_lock = threading.Lock()
+
+state = {
+    "is_active": True,
+    "whitelist": [],
+    "blacklist": [],
+}
+
+# Aynı bilinmeyen siteyi tekrar tekrar AI'a ve sunucuya göndermemek için önbellek
+ai_cache: Dict[str, bool] = {}
 
 
 def signal_handler(signum, frame):
-    logger.info("Durdurma sinyali alındı. Program kapanıyor...")
+    logger.info("Program durduruluyor...")
     stop_event.set()
 
 
 signal.signal(signal.SIGINT, signal_handler)
 
 
+def sync_config_from_server() -> None:
+    """Öğretmen bilgisayarından aktif/pasif durumunu ve listeleri çeker."""
+    url = f"{SERVER_BASE_URL}/config/"
+    try:
+        resp = requests.get(url, timeout=10)
+        if resp.status_code == 200:
+            data = resp.json()
+            with config_lock:
+                state["is_active"] = data.get("is_active", True)
+                state["whitelist"] = [x.lower() for x in data.get("whitelist", [])]
+                state["blacklist"] = [x.lower() for x in data.get("blacklist", [])]
+            logger.info(
+                f"Güncellendi | Aktif: {state['is_active']} | "
+                f"İzinli: {len(state['whitelist'])} | Yasaklı: {len(state['blacklist'])}"
+            )
+        else:
+            logger.warning(f"Sunucu hatası: HTTP {resp.status_code}")
+    except Exception as e:
+        logger.error(f"Öğretmen PC'ye bağlanılamadı: {e}")
+
+
+def sync_loop() -> None:
+    while not stop_event.is_set():
+        sync_config_from_server()
+        stop_event.wait(SYNC_INTERVAL)
+
+
+def report_suggestion_to_server(domain: str, raw_title: str, ai_is_game: bool) -> None:
+    """Listede olmayan siteyi öğretmen paneline öneri olarak gönderir."""
+    url = f"{SERVER_BASE_URL}/report/"
+    payload = {
+        "domain": domain,
+        "raw_title": raw_title,
+        "ai_is_game": ai_is_game,
+        "pc_name": PC_NAME,
+    }
+    try:
+        requests.post(url, json=payload, timeout=8)
+        logger.info(f"Öneri gönderildi: {domain} (Oyun mu: {ai_is_game})")
+    except Exception as e:
+        logger.error(f"Öneri gönderilemedi: {e}")
+
+
 def is_browser(title: str) -> bool:
     return any(b.lower() in title.lower() for b in BROWSERS)
+
+
+def clean_title(title: str) -> str:
+    clean = title
+    for b in BROWSERS:
+        clean = re.sub(re.escape(f" - {b}"), "", clean, flags=re.I)
+        clean = re.sub(re.escape(b), "", clean, flags=re.I)
+    return clean.strip()
+
 
 def extract_domain(title: str) -> str:
     clean = clean_title(title)
@@ -107,23 +131,11 @@ def extract_domain(title: str) -> str:
     return m.group(1).lower() if m else clean.lower()
 
 
-def is_whitelisted(domain: str) -> bool:
-    if not domain:
-        return True
-    d = domain.lower()
-    return any(w.lower() in d for w in WHITELIST)
-
-
 def ask_groq_is_gaming_site(site_info: str) -> Optional[bool]:
-    """
-    Groq API'ya site bilgisini gönderir ve bu bir oyun sitesi mi diye sorar.
-    True: oyun sitesi, False: değil, None: hata/api anahtarı yok.
-    """
-    if not GROQ_API_KEY or GROQ_API_KEY == "YOUR_GROQ_API_KEY":
+    if not GROQ_API_KEY:
+        logger.warning("GROQ_API_KEY tanımlı değil.")
         return None
-
     try:
-        
         client = Groq(api_key=GROQ_API_KEY)
         completion = client.chat.completions.create(
             model=GROQ_MODEL,
@@ -131,20 +143,18 @@ def ask_groq_is_gaming_site(site_info: str) -> Optional[bool]:
                 {
                     "role": "system",
                     "content": (
-                        "Sen bir web filtreleme asistanısın. Kullanıcı sana bir web sitesi bilgisi verir "
-                        "ve bu bir oyun sitesi mi diye sorar. Sadece 'Evet' veya 'Hayır' cevap ver."
+                        "Sen bir okul laboratuvarı web filtreleme asistanısın. "
+                        "Verilen tarayıcı sekme başlığı veya domain bir oyun sitesine/oyuna aitse "
+                        "sadece 'Evet', değilse sadece 'Hayır' yaz."
                     ),
                 },
                 {
                     "role": "user",
-                    "content": (
-                        f"Şu web sitesi bir oyun sitesi mi? Sadece 'Evet' veya 'Hayır' olarak yanıtla. "
-                        f"Site bilgisi: {site_info}"
-                    ),
+                    "content": f"Bu bir oyun sitesi mi? Site bilgisi: {site_info}",
                 },
             ],
-            temperature=GROQ_TEMPERATURE,
-            max_tokens=GROQ_MAX_TOKENS,
+            temperature=0.8,
+            max_tokens=50,
         )
         answer = completion.choices[0].message.content.strip().lower()
         return "evet" in answer
@@ -153,113 +163,92 @@ def ask_groq_is_gaming_site(site_info: str) -> Optional[bool]:
         return None
 
 
-def fallback_is_gaming_site(site_info: str) -> bool:
-    """
-    Groq yoksa veya başarısız olursa anahtar kelime tabanlı basit filtreleme yapar.
-    """
-    domain = extract_domain(site_info)
-    if is_whitelisted(domain):
-        return False
-    d = domain.lower()
-    for gd in GAMING_DOMAINS:
-        if gd in d:
-            return True
-    clean = clean_title(site_info).lower()
-    for kw in GAME_KEYWORDS:
-        if kw in clean:
-            return True
-    return False
-
-
-def clean_title(title: str) -> str:
-    clean = title
-    for b in BROWSERS:
-        clean = re.sub(re.escape(f" - {b}"), "", clean, flags=re.I)
-        clean = re.sub(re.escape(b), "", clean, flags=re.I)
-    return clean.strip()
 def close_active_tab() -> None:
     try:
+        active_window = gw.getActiveWindow()
+        if active_window:
+            active_window.activate()
+        time.sleep(0.15)
         pyautogui.hotkey("ctrl", "w")
-        logger.info("Oyun sitesi tespit edildi! Sekme kapatıldı (Ctrl + W).")
+        logger.warning("Oyun sitesi tespit edildi! Sekme kapatıldı (Ctrl + W).")
     except Exception as e:
-        logger.error(f"Sekme kapatılırken hata oluştu: {e}")
+        logger.error(f"Sekme kapatılırken hata: {e}")
 
 
 def get_active_window_title() -> Optional[str]:
     try:
-        active_window = gw.getActiveWindow()
-        if active_window and active_window.title:
-            return active_window.title
-    except Exception as e:
-        logger.debug(f"Pencere başlığı alınırken hata: {e}")
+        win = gw.getActiveWindow()
+        if win and win.title:
+            return win.title
+    except Exception:
+        pass
     return None
 
 
 def monitor_loop() -> None:
     last_title = ""
-    logger.info("Tarayıcı takibi başlatıldı... Çıkmak için Ctrl+C tuşlarına basın.")
+    logger.info("Tarayıcı takibi başladı...")
 
     while not stop_event.is_set():
-        title = get_active_window_title()
+        with config_lock:
+            active = state["is_active"]
+            whitelist = list(state["whitelist"])
+            blacklist = list(state["blacklist"])
 
+        if not active:
+            time.sleep(1.0)
+            continue
+
+        title = get_active_window_title()
         if title and title != last_title:
             if is_browser(title):
-                domain = extract_domain(title)
                 clean = clean_title(title)
+                domain = extract_domain(title)
 
-                logger.info(f"Tarayıcıda görüntülenen: {clean}")
+                if clean:
+                    # 1. İzinli liste kontrolü
+                    if any(w in domain or w in clean.lower() for w in whitelist):
+                        logger.debug(f"İzinli site: {clean}")
 
-                if is_whitelisted(domain):
-                    logger.debug(f"Beyaz listedede, atlanıyor: {domain}")
-                else:
-                    is_game = ask_groq_is_gaming_site(clean)
-
-                    if is_game is None:
-                        # Groq yok veya hata -> fallback
-                        is_game = fallback_is_gaming_site(clean)
-                        if is_game:
-                            logger.warning(f"Fallback ile oyun sitesi tespit edildi: {clean}")
-                    elif is_game:
-                        logger.warning(f"Groq tarafından oyun sitesi olarak belirlendi: {clean}")
-
-                    if is_game:
-                        try:
-                            active_window = gw.getActiveWindow()
-                            if active_window:
-                                active_window.activate()
-                        except Exception:
-                            pass
-
-                        time.sleep(0.2)
+                    # 2. Yasaklı liste kontrolü
+                    elif any(b in domain or b in clean.lower() for b in blacklist):
+                        logger.warning(f"Yasaklı listede tespit edildi: {clean}")
                         close_active_tab()
+
+                    # 3. İki listede de yok -> Groq'a sor ve panele öneri gönder
+                    else:
+                        if domain in ai_cache:
+                            is_game = ai_cache[domain]
+                        else:
+                            is_game = ask_groq_is_gaming_site(clean)
+                            if is_game is not None:
+                                ai_cache[domain] = is_game
+                                threading.Thread(
+                                    target=report_suggestion_to_server,
+                                    args=(domain, clean, is_game),
+                                    daemon=True,
+                                ).start()
+
+                        if is_game:
+                            close_active_tab()
 
             last_title = title
 
         time.sleep(CHECK_INTERVAL)
 
-    logger.info("Takip durduruldu.")
-
 
 def main() -> None:
-    print("=" * 60)
-    print("Oyun Sitesi Engelleyici - Yapay Zeka Entegrasyonlu")
-    print("=" * 60)
-    print(f"Desteklenen tarayıcılar: {', '.join(BROWSERS)}")
-    print(f"Kontrol aralığı: {CHECK_INTERVAL} saniye")
-    print(f"Model: {GROQ_MODEL}")
-    print(f"Groq API: {'Aktif' if GROQ_API_KEY and GROQ_API_KEY != 'YOUR_GROQ_API_KEY' else 'Devre dışı (fallback modu)'}")
-    print(f"Beyaz liste: {', '.join(WHITELIST)}")
-    print("=" * 60)
-    print()
+    sync_config_from_server()
+    threading.Thread(target=sync_loop, daemon=True).start()
 
     try:
         monitor_loop()
     except KeyboardInterrupt:
         pass
     finally:
+        stop_event.set()
         logger.info("Program kapatıldı.")
 
 
 if __name__ == "__main__":
     main()
-
