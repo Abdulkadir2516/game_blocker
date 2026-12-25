@@ -21,7 +21,7 @@ Proje birbiriyle yerel ağ üzerinden haberleşen iki ana bileşenden oluşur:
 
 * **Backend & Panel:** Python, Django, Bootstrap 5, SQLite
 * **İstemci:** Python, `pygetwindow`, `pyautogui`, `requests`, `python-dotenv`
-* **Yapay Zeka:** Groq API (`llama-3.1-8b-instant`)
+* **Yapay Zeka:** Groq API (`openai/gpt-oss-120b`)
 
 ## Kurulum ve Çalıştırma
 
